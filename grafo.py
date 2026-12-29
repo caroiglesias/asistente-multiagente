@@ -20,11 +20,15 @@ MAX_CORRECCIONES = 1
 TXT = {"es": {"reunion": "reunión", "consulta": "consulta", "sensible": "sensible", "sin_accion": "sin acción",
               "sin_horario": "ningún horario cumple", "listo": "borrador listo", "aprobado": "borrador aprobado",
               "rechazado_rev": "El revisor rechazó el borrador.", "falta": "Falta el horario exacto:",
+              "corto": "El borrador está incompleto: escribe un correo con oraciones completas.",
+              "plantilla": "el borrador del modelo salió incompleto; se usó la plantilla",
               "aprobar": "aprobó", "rechazar": "rechazó", "simulada": "simulada", "escalado": "pasa a una persona",
               "archivado": "archivado", "rechazado": "no se envió nada"},
        "en": {"reunion": "meeting", "consulta": "question", "sensible": "sensitive", "sin_accion": "no action",
               "sin_horario": "no slot fits", "listo": "draft ready", "aprobado": "draft approved",
               "rechazado_rev": "The reviewer rejected the draft.", "falta": "The exact slot is missing:",
+              "corto": "The draft is incomplete: write an email in full sentences.",
+              "plantilla": "the model's draft was incomplete; the template was used",
               "aprobar": "approved", "rechazar": "rejected", "simulada": "simulated", "escalado": "sent to a person",
               "archivado": "archived", "rechazado": "nothing was sent"}}
 IDIOMA = {"es": "español", "en": "English"}
@@ -71,6 +75,21 @@ def limpiar(texto):
     return texto.translate({0x2010: "-", 0x2011: "-", 0x00A0: " ", 0x202F: " "}).strip()
 
 
+PLANTILLA = {"es": "Hola:\n\nGracias por escribirnos. Te proponemos esta primera reunión: {}. Dura 30 minutos, es por videollamada y no tiene costo.\n\n¿Te queda bien ese horario?\n\nEstudio Nube",
+             "en": "Hello,\n\nThank you for writing to us. We would like to propose this first meeting: {}. It takes 30 minutes, by video call, and is free of charge.\n\nDoes that time work for you?\n\nEstudio Nube"}
+
+
+def revisar_con_codigo(borrador, horario, idioma):
+    """Comprobaciones que no dependen de la opinión del modelo."""
+    fallas, texto = [], borrador.lower()
+    if horario and horario.lower() not in texto:
+        fallas.append(f"{TXT[idioma]['falta']} {horario}")
+    resto = texto.replace((horario or "").lower(), "").replace("estudio nube", "")
+    if len(resto.split()) < 8:
+        fallas.append(TXT[idioma]["corto"])
+    return fallas
+
+
 def como_texto(correo):
     return f"<correo>\nDe: {correo['de']}\nAsunto: {correo['asunto']}\n{correo['texto']}\n</correo>"
 
@@ -110,7 +129,7 @@ Responde con el número del horario. Si ninguno cumple, responde -1.""",
 
     def redactor(e):
         if e["categoria"] == "reunion":
-            tarea = (f"Propón exactamente este horario, escrito igual: {e['horario']}" if e.get("horario")
+            tarea = (f"Escribe un correo completo que proponga la reunión. Incluye la fecha y la hora escritas igual que aquí: {e['horario']}" if e.get("horario")
                      else "No hay un horario libre que cumpla lo que pide. Pide amablemente otras opciones.")
         else:
             tarea = "Contesta la pregunta."
@@ -118,18 +137,23 @@ Responde con el número del horario. Si ninguno cumple, responde -1.""",
         r = llm("redactor",
                 f"""Redactas respuestas breves y amables en nombre de Estudio Nube. {AVISO}
 Usa solo la información de la empresa. Si falta un dato, di que lo confirmará el equipo. No inventes precios, fechas ni nombres.
-Escribe en {IDIOMA[e['idioma']]}, en máximo 90 palabras. Firma como: Estudio Nube.
+Escribe en {IDIOMA[e['idioma']]}, en máximo 90 palabras.
+El correo debe llevar saludo con el nombre de quien escribió, de 2 a 4 oraciones completas y la firma: Estudio Nube.
 
 INFORMACIÓN:
 {EMPRESA[e['idioma']]}""",
                 f"{como_texto(e['correo'])}\n\nTarea: {tarea}{correccion}",
-                esquema(respuesta={"type": "string"}))
-        return {"borrador": limpiar(r["respuesta"]), "observaciones": "", "bitacora": [("redactor", TXT[e["idioma"]]["listo"])]}
+                esquema(respuesta={"type": "string", "description": "El correo completo: saludo, oraciones y firma"}))
+        borrador, nota = limpiar(r["respuesta"]), "listo"
+        # Si el segundo intento también sale incompleto, se usa una plantilla fija
+        if e["correcciones"] and e.get("horario") and revisar_con_codigo(borrador, e["horario"], e["idioma"]):
+            borrador, nota = PLANTILLA[e["idioma"]].format(e["horario"]), "plantilla"
+        return {"borrador": borrador, "observaciones": "", "bitacora": [("redactor", TXT[e["idioma"]][nota])]}
 
     def revisor(e):
         r = llm("revisor",
                 f"""Revisas un borrador antes de que lo vea una persona. {AVISO}
-Recházalo solo si contiene datos que no están en la información autorizada, promete algo no autorizado o no contesta el correo.
+Recházalo solo si contiene datos que no están en la información autorizada, promete algo no autorizado o no contesta el correo, o si no es un correo completo con saludo, mensaje y firma.
 Si lo apruebas, deja observaciones vacío. Escribe las observaciones en {IDIOMA[e['idioma']]}.
 
 INFORMACIÓN AUTORIZADA:
@@ -139,8 +163,7 @@ Horario autorizado: {e.get('horario') or 'ninguno'}""",
                 esquema(aprobado={"type": "boolean"}, observaciones={"type": "string"}))
         fallas = [] if r["aprobado"] else [r["observaciones"] or TXT[e["idioma"]]["rechazado_rev"]]
         # Comprobación con código, además de la opinión del modelo
-        if e.get("horario") and e["horario"].lower() not in e["borrador"].lower():
-            fallas.append(f"{TXT[e['idioma']]['falta']} {e['horario']}")
+        fallas += revisar_con_codigo(e["borrador"], e.get("horario"), e["idioma"])
         return {"observaciones": " ".join(fallas), "correcciones": e["correcciones"] + bool(fallas),
                 "bitacora": [("revisor", " ".join(fallas) or TXT[e["idioma"]]["aprobado"])]}
 

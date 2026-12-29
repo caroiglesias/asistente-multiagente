@@ -19,7 +19,7 @@ def correr(categoria, numero=0, aprobados=(True,), borrador=None):
         if agente == "agenda":
             return {"numero": numero}
         if agente == "redactor":
-            return {"respuesta": borrador or f"Hola, te propongo {H[0]}."}
+            return {"respuesta": borrador or f"Hola, Mariana. Gracias por escribirnos. Te propongo vernos el {H[0]}. ¿Te queda bien? Estudio Nube"}
         ok = votos.pop(0) if len(votos) > 1 else votos[0]
         return {"aprobado": ok, "observaciones": "" if ok else "dato inventado"}
     g, c = crear_grafo(llm), {"configurable": {"thread_id": "1"}}
@@ -59,9 +59,19 @@ def test_revisor_pide_una_correccion_y_no_se_cicla():
     assert llamadas.count("redactor") == 2 and g.get_state(c).values["observaciones"]
 
 
-def test_codigo_detecta_si_falta_el_horario():
-    g, c, _ = correr("reunion", borrador="Nos vemos pronto.")
-    assert "Falta el horario" in g.get_state(c).values["observaciones"]
+def test_borrador_incompleto_se_corrige_o_usa_plantilla():
+    # Caso real: el redactor contestó solo con la fecha y el revisor lo aprobó
+    for malo in (H[0], "Nos vemos pronto."):
+        g, c, llamadas = correr("reunion", borrador=malo)
+        e = g.get_state(c).values
+        assert llamadas.count("redactor") == 2 and e["observaciones"] == ""
+        assert H[0] in e["borrador"] and "Gracias por escribirnos" in e["borrador"]
+        assert any("plantilla" in detalle for _, detalle in e["bitacora"])
+
+
+def test_consulta_incompleta_avisa_a_la_persona():
+    g, c, _ = correr("consulta", borrador="4 semanas")
+    assert "incompleto" in g.get_state(c).values["observaciones"]
 
 
 def test_horarios_son_de_la_proxima_semana_y_libres():
@@ -71,5 +81,5 @@ def test_horarios_son_de_la_proxima_semana_y_libres():
 
 def test_acepta_guiones_y_espacios_especiales():
     raro = H[0].replace(" ", "\u202f").capitalize()
-    g, c, _ = correr("reunion", borrador=f"Te propongo: {raro}")
+    g, c, _ = correr("reunion", borrador=f"Hola, Mariana. Gracias por escribirnos. Te proponemos esta reunión: {raro}")
     assert g.get_state(c).values["observaciones"] == ""
